@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from secrets import token_urlsafe
 import atexit
+import hashlib
 import os
 import shutil
 import subprocess
@@ -142,7 +143,7 @@ def check_database():
         conn.rollback()
         return evidence,[small,big]
 
-db_evidence,plans=check_database()
+db_evidence,plans=([],[]) if "--targeted" in sys.argv else check_database()
 def sql(q, args=(), one=True):
  with psycopg.connect(ADMIN) as conn:
   conn.execute('SET LOCAL search_path=hotel_labs,public')
@@ -193,6 +194,7 @@ def case(id,title,links,scenario,pre,data,steps,expected):
         'elapsed_ms':round((time.perf_counter()-t)*1000,2),'executed_at':datetime.now(timezone.utc).isoformat()}
    results.append(row)
    print(id,status,title,actual[:150],flush=True)
+  run.case_id=id
   tasks.append(run);return run
  return decorate
 tasks=[]
@@ -222,6 +224,10 @@ def _():req(None,'POST','/api/auth/login',{'email':EMAILS['guest'],'password':'W
 def _():
  for i in range(5):req(None,'POST','/api/auth/login',{'email':'bruteforce@lr8.test','password':'Wrong-2026!'},401)
  r=req(None,'POST','/api/auth/login',{'email':'bruteforce@lr8.test','password':'Wrong-2026!'});check(r.status_code==429,'Шестая попытка должна быть ограничена, получено '+str(r.status_code))
+ key=hashlib.sha256(b'testclient\0bruteforce@lr8.test').hexdigest()
+ counts=sql("select count(*) filter(where action='LOGIN_FAILURE'),count(*) filter(where action='LOGIN_BLOCKED') from audit_events where entity_type='authentication' and details->>'key'=%s",(key,))
+ check(counts==(5,1) and r.headers.get('retry-after')=='60','Пять отказов, одно событие блокировки, Retry-After 60')
+ return 'Пять HTTP 401, затем HTTP 429; зарегистрировано LOGIN_BLOCKED.'
 @case('TC-006','Регистрация гостя и уникальность почты','FR-2.1.1 UC-01 FE-1','UC-01: B; A-дубликат','Почта отсутствует','lr8.register@example.test; имя Тест ЛР8; телефон +79990000000','1. Зарегистрировать гостя. 2. Повторить запрос. 3. Сверить единственность записи.','201 и роль guest; повтор 409; одна запись.')
 def _():
  data={'email':'lr8.register@example.test','password':PASSWORD,'repeat':PASSWORD,'name':'Тест ЛР8','phone':'+79990000000','consent':True}
@@ -305,7 +311,13 @@ def _():
  cmd('guest','service','1',{'booking':ctx['br'],'quantity':2});r=sql('select quantity,unit_price from service_orders where reservation_room_id=%s order by service_order_id desc limit 1',(rid(ctx['br']),));check(float(r[0])==2 and float(r[1])==950,'Заказ 2 × 950')
 @case('TC-031','Начисление услуги после оказания','UC-16 BR-3.2.11 BR-3.3.6','UC-16: B','Заказ TC-030 ещё не оказан','service_orders.status=ORDERED; начисление 1900','1. Сверить отсутствие преждевременного начисления. 2. Подтвердить оказание в БД. 3. Сверить начисление.','До оказания начисления нет; после оказания одна проводка 1900.')
 def _():
- so=scalar('select service_order_id from service_orders where reservation_room_id=%s order by service_order_id desc limit 1',(rid(ctx['br']),));check(scalar("select count(*) from folio_entries where service_order_id=%s",(so,))==0,'До оказания начисления нет');sql("update service_orders set status='COMPLETED',completed_at=now() where service_order_id=%s",(so,));check(float(scalar('select coalesce(sum(signed_amount),0) from folio_entries where service_order_id=%s',(so,)))==1900,'После оказания должна автоматически появиться проводка 1900');return 'Экран подтверждения услуги в ЛР7 отсутствует; проверен переход статуса в БД.'
+ so=scalar('select service_order_id from service_orders where reservation_room_id=%s order by service_order_id desc limit 1',(rid(ctx['br']),));check(scalar("select count(*) from folio_entries where service_order_id=%s",(so,))==0,'До оказания начисления нет');sql("update service_orders set status='COMPLETED' where service_order_id=%s",(so,))
+ check(float(scalar('select coalesce(sum(signed_amount),0) from folio_entries where service_order_id=%s',(so,)))==1900,'После оказания должна автоматически появиться проводка 1900')
+ sql("update service_orders set status='COMPLETED' where service_order_id=%s",(so,))
+ count,amount=sql("select count(*),sum(signed_amount) from folio_entries where service_order_id=%s and operation_kind='SERVICE'",(so,))
+ check(count==1 and amount==1900,'Повторный UPDATE оставил одну проводку 1900')
+ check(scalar("select completed_at is not null from service_orders where service_order_id=%s",(so,)),'Проставлена отметка оказания')
+ return 'Прямой UPDATE начислил 1900 RUB; повтор сохранил ровно одну проводку SERVICE.'
 @case('TC-032','Ущерб гостя и начисление на счёт','UC-15 FE-25 BR-3.2.10','UC-15: B','Открытый folio','description=Повреждение стула ЛР8; amount=500; payer=Гость','1. Зарегистрировать ущерб. 2. Проверить ремонтное основание и проводку.','DAMAGE 500 со ссылкой на maintenance_requests.')
 def _():
  cmd('reception','damage',ctx['br'],{'description':'Повреждение стула ЛР8','amount':500,'payer':'Гость'});r=sql("select e.signed_amount,m.damage_assessment from folio_entries e join maintenance_requests m using(maintenance_id) where e.folio_id=%s and operation_kind='DAMAGE'",(folio(ctx['br']),));check(float(r[0])==500 and r[1]['confirmed'],'Ущерб подтверждён и начислен')
@@ -359,6 +371,9 @@ def _():
 @case('TC-048','История двух изменений тарифа в один день','FR-2.3.2','UC-18: A-повторное изменение','Тариф уже изменён TC-046 в текущие операционные сутки','Изменить базовую цену 5000→5100 в ту же дату','1. Запомнить число версий. 2. Повторно изменить тариф. 3. Сверить сохранность предыдущей цены в истории.','История сохраняет обе последовательные цены и автора каждого изменения.')
 def _():
  n=scalar('select count(*) from tariff_versions where tariff_id=1');cmd('manager','tariff','TR-1',{**ctx['tariffdata'],'price':5100});m=scalar('select count(*) from tariff_versions where tariff_id=1');check(m>n,'Новая версия должна сохранять предыдущую цену; число версий '+str(n)+' → '+str(m))
+ history=sql('select nightly_price,changed_by,superseded_at is null from tariff_versions where tariff_id=1 and valid_from=%s order by version_id',(TODAY,),one=False)
+ check(history==[(5000,3,False),(5100,3,True)],'Обе цены и автор сохранены, действует только последняя')
+ return f'Версии {n} → {m}; 5000 и 5100 RUB с автором 3; действующая цена 5100 RUB.'
 @case('TC-049','Просмотр лояльности и реестр баллов','FR-2.3.7 UC-07 FE-13','UC-07: B (чтение)','Гость авторизован; тестовая копия','Две операции лояльности +100 и -30','1. Записать тестовые операции реестра. 2. Прочитать гостевое состояние. 3. Сопоставить баланс.','Баланс равен 70; операции не теряются.')
 def _():
  sql("insert into loyalty_ledger(guest_id,entry_kind,points,reason) values(1,'EARN',100,'ЛР8'),(1,'SPEND',-30,'ЛР8')");s=req('guest','GET','/api/state',expected=200).json()['state'];check(scalar('select sum(points) from loyalty_ledger where guest_id=1')==70,'Баланс реестра 70');check(sum(x['points'] for x in s['loyalty'])==70,'Сумма операций DTO равна 70');return 'В API две операции +100 и -30, баланс 70; автоматическое начисление и списание через UI здесь не проверены.'
@@ -368,14 +383,28 @@ def _():
 @case('TC-051','Объединение прав нескольких ролей','FR-2.1.3','UC-26: A-совмещение ролей','Менеджер гостиницы 1 имеет вторую роль HOUSEKEEPER','Дополнительное назначение user=3; role=HOUSEKEEPER; hotel=1','1. Назначить вторую роль в тестовой БД. 2. Создать уборку от менеджера.','Действие разрешено по объединению ролей (200).')
 def _():
  sql("insert into role_assignments(user_id,hotel_id,role_code) values(3,1,'HOUSEKEEPER')");r=cmd('manager','new-cleaning','',{'room':'2','assignee':NAMES['housekeeping'],'type':'Плановая','priority':'Обычный'},expected=None);check(r.status_code==200,'При второй роли HOUSEKEEPER ожидается 200, получено '+str(r.status_code))
+ sql("insert into role_assignments(user_id,hotel_id,role_code) values(3,2,'HOTEL_MANAGER')")
+ cmd('manager','new-cleaning','',{'room':'7','assignee':NAMES['housekeeping'],'type':'Плановая','priority':'Обычный'},403)
+ scoped=req('manager','GET','/api/state',expected=200,headers={'X-Contour-Role':'housekeeping'}).json()
+ check({h['id'] for h in scoped['state']['hotels']}=={1},'Для HOUSEKEEPER доступна только гостиница 1')
+ req('manager','GET','/api/state',expected=403,headers={'X-Contour-Role':'admin'})
+ check_id=scalar("select max(housekeeping_id) from housekeeping_tasks where room_id=2")
+ cmd('manager','cleaning-status',f'HK-{check_id}',{'status':'DONE'})
+ return 'Уборка в гостинице 1 – HTTP 200; в гостинице 2 – HTTP 403, несмотря на отдельную роль менеджера в ней.'
 @case('TC-052','Пароли хранятся в виде хешей','NFR-4.4.5','Безопасность: хранение','В тестовой БД установлен известный пароль','Пароль тестового стенда','1. Прочитать password_hash. 2. Проверить Argon2 и отсутствие открытого пароля.','Argon2id-хеш; проверка пароля успешна; значение отличается от пароля.')
 def _():
  h=scalar('select password_hash from users where user_id=1');check(h.startswith('$argon2id$') and h!=PASSWORD,'Argon2id вместо пароля');check(database.passwords.verify(h,PASSWORD),'Хеш проверяет пароль');return 'Argon2id подтверждён; сам хеш в журнал не включён.'
 @case('TC-053','Окончание сессии после 30 минут бездействия','NFR-4.4.7','Безопасность: граничный','Сотрудник авторизован','Сдвинуть expires_at тестовой сессии на 31 минуту от создания при нормативе 30 минут','1. Создать сессию. 2. Проверить её срок относительно now().','Сессия персонала по умолчанию ограничена 30 минутами бездействия.')
 def _():
  hours=scalar('select max(extract(epoch from(expires_at-created_at))/3600) from app_security.sessions where user_id=2')
- sql("update app_security.sessions set created_at=now()-interval '31 minutes',expires_at=now()+interval '449 minutes' where user_id=2 and revoked_at is null")
+ sql("update app_security.sessions set created_at=now()-interval '31 minutes',last_seen_at=now()-interval '29 minutes',expires_at=now()+interval '449 minutes' where user_id=2 and revoked_at is null")
+ req('reception','GET','/api/auth/me',expected=200)
+ check(scalar("select last_seen_at>now()-interval '1 minute' from app_security.sessions where user_id=2 and revoked_at is null"),'Активность продлила интервал')
+ sql("update app_security.sessions set created_at=now()-interval '31 minutes',last_seen_at=now()-interval '31 minutes',expires_at=now()+interval '449 minutes' where user_id=2 and revoked_at is null")
  r=req('reception','GET','/api/auth/me');check(r.status_code==401,'После моделирования 31 минуты бездействия ожидается 401, получено '+str(r.status_code)+'; исходный срок сессии '+str(round(float(hours),2))+' ч')
+ r=req('reception','POST','/api/auth/login',{'email':EMAILS['reception'],'password':PASSWORD},200)
+ csrf['reception']=r.json()['csrf']
+ return '29 минут: HTTP 200 и обновление last_seen_at; 31 минута: HTTP 401 при будущем expires_at.'
 @case('TC-054','Ночной аудит при кассовом расхождении','UC-20 FR-2.6.8 BR-3.3.11 NFR-4.3.6 FE-22','UC-20: B→A1','Открыт день NA-1','actualCash=0 при ненулевой учётной кассе; verified=true','1. Проверить аудит с нулевой кассой. 2. Попытаться закрыть день. 3. Сверить состояние.','Расхождение показано; закрытие 409; день остаётся OPEN; результат сохранён.')
 def _():
  r=req('accountant','POST','/api/audits/NA-1/check',{'data':{'actualCash':0}},200).json();ctx['audit']=r;cmd('accountant','close-day','NA-1',{'actualCash':0,'verified':True},409);check(scalar('select status from operational_days where day_id=1')!='CLOSED','День не закрыт');return str(r)
@@ -454,7 +483,10 @@ with TestClient(app.app) as life:
     anon=TestClient(app.app)
     clients.update({role:TestClient(app.app) for role in ROLES})
     for task in tasks:
-        task()
+        if "--targeted" not in sys.argv or task.case_id in (
+            "TC-003","TC-005","TC-011","TC-030","TC-031","TC-046","TC-048","TC-051","TC-053"
+        ):
+            task()
     for client in clients.values():
         client.close()
     anon.close()
@@ -467,8 +499,9 @@ for item in results:
     detail=item['actual']
     if item['id']=='TC-001':
         detail='HTTP 200; подключена отдельная БД; 31 предметная таблица; 7 представлений.'
-    elif item['id']=='TC-054':
-        detail='Учётная касса 10100 RUB, фактическая 0 RUB, расхождение −10100 RUB; ответ 409, сутки остались открыты.'
+    elif item['id']=='TC-054' and item['status']=='PASS':
+        audit=ctx['audit']
+        detail=f"Учётная касса {audit['expectedCash']} RUB, фактическая 0 RUB; ответ 409, сутки остались открыты." 
     lines.append(f'{item["id"]} {item["status"]} | {item["title"]} | {detail}')
 lines.extend(['','Проверка процедур и SQL',*(f'{i} {s} | {t}' for i,s,t in db_evidence),
               '','Планы запросов (10 номеров; 6000 синтетических складских движений, затем откат)','',*plans])

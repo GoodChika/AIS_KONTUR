@@ -1,0 +1,1028 @@
+@startuml C01
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+entity "Гостиница" as hotel
+entity "Категория номера" as category
+entity "Номер" as room
+entity "Тариф" as rate
+entity "История цены тарифа" as version
+entity "Заказчик" as guest
+entity "Корпоративный договор" as contract
+entity "Бронирование" as booking
+entity "Размещение" as part
+entity "Участник размещения" as member
+entity "Проживание" as stay
+hotel ||--o{ category
+category ||--o{ room
+category ||--o{ rate
+rate ||--o{ version
+guest ||--o{ booking
+contract |o--o{ booking
+booking ||--o{ part
+room ||--o{ part
+rate ||--o{ part
+part ||--o{ member
+part ||--o| stay
+@enduml
+
+@startuml C02
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+entity "Размещение" as part
+entity "Счёт гостя" as folio
+entity "Движение по счёту" as posting
+entity "Платёж или возврат" as payment
+entity "Фискальная запись" as receipt
+entity "Услуга гостиницы" as service
+entity "Заказ услуги" as order
+entity "Гостиница" as hotel
+entity "Операционные сутки" as day
+part ||--o| folio
+folio ||--o{ posting
+folio ||--o{ payment
+posting |o--o| payment
+payment ||--o{ receipt
+hotel ||--o{ service
+hotel ||--o{ day
+service ||--o{ order
+part ||--o{ order
+order |o--o{ posting
+@enduml
+
+@startuml C03
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+entity "Гостиница" as hotel
+entity "Номер" as room
+entity "Оснащение" as asset
+entity "Задание на уборку" as task
+entity "Ремонтная заявка" as repair
+entity "Заявка на закупку" as request
+entity "Заказ поставщику" as order
+entity "Поставщик" as supplier
+entity "Складская позиция" as material
+entity "Складское движение" as movement
+hotel ||--o{ room
+hotel ||--o{ material
+room ||--o{ asset
+room ||--o{ task
+room ||--o{ repair
+asset |o--o{ repair
+repair |o--o{ request
+request ||--o{ order
+supplier ||--o{ order
+material ||--o{ movement
+order |o--o{ movement
+@enduml
+
+@startuml P04
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+left to right direction
+entity "hotels" as hotels {
+  hotel_id : bigint «PK»
+  name : text
+  timezone : text
+  active : boolean
+}
+
+entity "room_categories" as room_categories {
+  category_id : bigint «PK»
+  hotel_id : bigint «FK»
+  name : text
+  capacity : integer
+}
+
+entity "rooms" as rooms {
+  room_id : bigint «PK»
+  hotel_id : bigint «FK»
+  category_id : bigint «FK»
+  room_number : text
+  operational_status : text
+}
+
+entity "tariffs" as tariffs {
+  tariff_id : bigint «PK»
+  hotel_id : bigint «FK»
+  category_id : bigint «FK»
+  base_price : numeric
+  refundable : boolean
+}
+
+entity "tariff_versions" as tariff_versions {
+  version_id : bigint «PK»
+  tariff_id : bigint «FK»
+  valid_from : date
+  valid_to : date
+  nightly_price : numeric
+  superseded_at : timestamptz
+}
+
+entity "corporate_contracts" as corporate_contracts {
+  contract_id : bigint «PK»
+  customer_name : text
+  hotel_id : bigint «FK»
+  valid_to : date
+}
+
+hotels |o--o{ corporate_contracts
+hotels ||--o{ room_categories
+room_categories ||--o{ rooms
+tariffs ||--o{ tariff_versions
+room_categories ||--o{ tariffs
+@enduml
+
+@startuml P05
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+entity "users" as users {
+  user_id : bigint «PK»
+  email : text
+  active : boolean
+}
+
+entity "corporate_contracts" as corporate_contracts {
+  contract_id : bigint «PK»
+  customer_name : text
+  valid_to : date
+}
+
+entity "reservations" as reservations {
+  reservation_id : bigint «PK»
+  guest_id : bigint «FK»
+  contract_id : bigint «FK»
+  booking_type : text
+  status : text
+}
+
+entity "rooms" as rooms {
+  room_id : bigint «PK»
+  room_number : text
+  operational_status : text
+}
+
+entity "tariffs" as tariffs {
+  tariff_id : bigint «PK»
+  base_price : numeric
+  refundable : boolean
+}
+
+entity "reservation_rooms" as reservation_rooms {
+  reservation_room_id : bigint «PK»
+  reservation_id : bigint «FK»
+  room_id : bigint «FK»
+  tariff_id : bigint «FK»
+  date_from : date
+  date_to : date
+  status : text
+}
+
+entity "reservation_guests" as reservation_guests {
+  reservation_guest_id : bigint «PK»
+  reservation_room_id : bigint «FK»
+  full_name : text
+}
+
+entity "stays" as stays {
+  stay_id : bigint «PK»
+  reservation_room_id : bigint «FK»
+  checked_in_at : timestamptz
+  checked_out_at : timestamptz
+}
+
+reservation_rooms ||--o{ reservation_guests
+reservations ||--o{ reservation_rooms
+rooms ||--o{ reservation_rooms
+tariffs ||--o{ reservation_rooms
+corporate_contracts |o--o{ reservations
+users ||--o{ reservations
+reservation_rooms ||--o| stays
+@enduml
+
+@startuml P06
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+entity "hotels" as hotels {
+  hotel_id : bigint «PK»
+  name : text
+  timezone : text
+  active : boolean
+}
+
+entity "operational_days" as operational_days {
+  day_id : bigint «PK»
+  hotel_id : bigint «FK»
+  business_date : date
+  status : text
+}
+
+entity "service_catalog" as service_catalog {
+  service_id : bigint «PK»
+  hotel_id : bigint «FK»
+  name : text
+  price : numeric
+}
+
+entity "service_orders" as service_orders {
+  service_order_id : bigint «PK»
+  reservation_room_id : bigint «FK»
+  service_id : bigint «FK»
+  unit_price : numeric
+  status : text
+}
+
+entity "reservation_rooms" as reservation_rooms {
+  reservation_room_id : bigint «PK»
+  date_from : date
+  date_to : date
+  status : text
+}
+
+entity "folios" as folios {
+  folio_id : bigint «PK»
+  reservation_room_id : bigint «FK»
+  status : text
+  currency : varchar
+}
+
+entity "folio_entries" as folio_entries {
+  entry_id : bigint «PK»
+  folio_id : bigint «FK»
+  operation_kind : text
+  signed_amount : numeric
+  service_date : date
+}
+
+entity "payment_transactions" as payment_transactions {
+  payment_id : bigint «PK»
+  folio_entry_id : bigint «FK»
+  payment_kind : text
+  amount : numeric
+}
+
+entity "fiscal_receipts" as fiscal_receipts {
+  receipt_id : bigint «PK»
+  payment_id : bigint «FK»
+  status : text
+}
+
+payment_transactions ||--o{ fiscal_receipts
+folios ||--o{ folio_entries
+reservation_rooms ||--o| folios
+hotels ||--o{ operational_days
+folio_entries |o--o| payment_transactions
+hotels ||--o{ service_catalog
+reservation_rooms ||--o{ service_orders
+service_catalog ||--o{ service_orders
+@enduml
+
+@startuml P07
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+entity "rooms" as rooms {
+  room_id : bigint «PK»
+  room_number : text
+  operational_status : text
+}
+
+entity "room_status_history" as room_status_history {
+  history_id : bigint «PK»
+  room_id : bigint «FK»
+  old_status : text
+  new_status : text
+}
+
+entity "room_assets" as room_assets {
+  asset_id : bigint «PK»
+  room_id : bigint «FK»
+  condition : text
+}
+
+entity "housekeeping_tasks" as housekeeping_tasks {
+  housekeeping_id : bigint «PK»
+  room_id : bigint «FK»
+  task_type : text
+  status : text
+}
+
+entity "maintenance_requests" as maintenance_requests {
+  maintenance_id : bigint «PK»
+  room_id : bigint «FK»
+  asset_id : bigint «FK»
+  blocking : boolean
+  status : text
+}
+
+entity "purchase_requests" as purchase_requests {
+  request_id : bigint «PK»
+  maintenance_id : bigint «FK»
+  status : text
+  lines : jsonb
+}
+
+entity "purchase_orders" as purchase_orders {
+  order_id : bigint «PK»
+  request_id : bigint «FK»
+  supplier_id : bigint «FK»
+  status : text
+  order_lines : jsonb
+}
+
+entity "suppliers" as suppliers {
+  supplier_id : bigint «PK»
+  name : text
+}
+
+entity "stock_items" as stock_items {
+  item_id : bigint «PK»
+  unit : text
+  min_qty : numeric
+}
+
+entity "stock_movements" as stock_movements {
+  movement_id : bigint «PK»
+  item_id : bigint «FK»
+  movement_kind : text
+  signed_qty : numeric
+  purchase_order_id : bigint «FK»
+}
+
+rooms ||--o{ housekeeping_tasks
+room_assets |o--o{ maintenance_requests
+rooms ||--o{ maintenance_requests
+purchase_requests ||--o{ purchase_orders
+suppliers ||--o{ purchase_orders
+maintenance_requests |o--o{ purchase_requests
+rooms ||--o{ room_assets
+rooms ||--o{ room_status_history
+purchase_orders |o--o{ stock_movements
+stock_items ||--o{ stock_movements
+@enduml
+
+@startuml P08
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+left to right direction
+entity "hotels" as hotels {
+  hotel_id : bigint «PK»
+  name : text
+  timezone : text
+  active : boolean
+}
+
+entity "users" as users {
+  user_id : bigint «PK»
+  email : text
+  active : boolean
+}
+
+entity "role_assignments" as role_assignments {
+  assignment_id : bigint «PK»
+  user_id : bigint «FK»
+  hotel_id : bigint «FK»
+  role_code : text
+  revoked_at : timestamptz
+}
+
+entity "app_security.sessions" as sessions {
+  token_hash : text «PK»
+  user_id : bigint «FK»
+  expires_at : timestamptz
+  last_seen_at : timestamptz
+}
+
+entity "audit_events" as audit_events {
+  event_id : bigint «PK»
+  actor_user_id : bigint «FK»
+  entity_type : text
+  occurred_at : timestamptz
+}
+
+entity "integration_messages" as integration_messages {
+  message_id : bigint «PK»
+  hotel_id : bigint «FK»
+  status : text
+  retry_at : timestamptz
+}
+
+entity "loyalty_ledger" as loyalty_ledger {
+  loyalty_entry_id : bigint «PK»
+  guest_id : bigint «FK»
+  entry_kind : text
+  points : integer
+}
+
+users ||--o{ sessions
+users |o--o{ audit_events
+hotels |o--o{ integration_messages
+users ||--o{ loyalty_ledger
+hotels |o--o{ role_assignments
+users ||--o{ role_assignments
+@enduml
+
+@startuml R00
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+left to right direction
+rectangle "Вход" as login
+rectangle "Регистрация" as register
+rectangle "Гость" as guest
+rectangle "Администратор стойки" as reception
+rectangle "Менеджер гостиницы" as manager
+rectangle "Служба номерного фонда" as housekeeping
+rectangle "Инженерная служба" as engineer
+rectangle "Снабженец" as procurement
+rectangle "Бухгалтер" as accountant
+rectangle "Управляющий сетью" as network
+rectangle "Администратор системы" as admin
+login --> register
+register --> guest
+login --> guest
+rectangle "Доступ по назначенной роли" as workspace
+login --> workspace
+workspace --> reception
+workspace --> manager
+workspace --> housekeeping
+workspace --> engineer
+workspace --> procurement
+workspace --> accountant
+workspace --> network
+workspace --> admin
+@enduml
+
+@startuml R01
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+top to bottom direction
+rectangle "Поиск номера" as catalog
+rectangle "Мои бронирования" as bookings
+rectangle "Бонусы" as loyalty
+rectangle "Услуги" as services
+rectangle "Профиль" as profile
+rectangle "Бронирование\n(диалог)" as new
+rectangle "Карточка брони" as booking
+rectangle "Изменение брони" as edit
+rectangle "Отмена\n(диалог)" as cancel
+rectangle "Оплата\n(диалог)" as pay
+rectangle "Заказ услуги\n(диалог)" as service
+catalog --> bookings
+catalog --> loyalty
+catalog --> services
+catalog --> profile
+catalog --> new
+new --> booking
+bookings --> booking
+booking --> edit
+edit --> booking
+booking --> cancel
+booking --> pay
+services --> service
+booking --> bookings
+service --> services
+@enduml
+
+@startuml R02
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+top to bottom direction
+rectangle "Бронирования" as bookings
+rectangle "Групповые брони" as groups
+rectangle "Счета гостей" as folios
+rectangle "Номерной фонд" as rooms
+rectangle "Поиск номера" as catalog
+rectangle "Бронирование\n(диалог)" as new
+rectangle "Карточка брони" as booking
+rectangle "Изменение брони" as edit
+rectangle "Регистрация заезда" as in
+rectangle "Оформление выезда" as out
+rectangle "Ущерб\n(диалог)" as damage
+rectangle "Групповая форма\n(диалог)" as groupnew
+rectangle "Карточка группы" as group
+rectangle "Карточка счёта" as folio
+rectangle "Оплата\n(диалог)" as pay
+bookings --> groups
+bookings --> folios
+bookings --> rooms
+bookings --> catalog
+catalog --> new
+new --> booking
+bookings --> booking
+booking --> edit
+booking --> in
+booking --> out
+out --> damage
+booking --> folio
+folios --> folio
+folio --> pay
+groups --> groupnew
+groupnew --> group
+groups --> group
+group --> booking
+rectangle "Возврат по счёту" as refund
+folio --> refund
+@enduml
+
+@startuml R03
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+rectangle "Показатели" as overview
+rectangle "Номерной фонд" as rooms
+rectangle "Тарифы" as tariffs
+rectangle "Отчётность" as reports
+rectangle "Статус номера\n(диалог)" as status
+rectangle "Тариф и сезон\n(диалог)" as tariff
+overview --> rooms
+overview --> tariffs
+overview --> reports
+rooms --> status
+tariffs --> tariff
+@enduml
+
+@startuml R04
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+rectangle "Задания на уборку" as cleaning
+rectangle "Номерной фонд" as rooms
+rectangle "Новое задание\n(диалог)" as new
+rectangle "Состояние задания\n(диалог)" as task
+rectangle "Статус номера\n(диалог)" as status
+cleaning --> rooms
+cleaning --> new
+cleaning --> task
+rooms --> status
+task --> rooms
+@enduml
+
+@startuml R05
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+rectangle "Ремонты" as maintenance
+rectangle "Оснащение" as assets
+rectangle "Номерной фонд" as rooms
+rectangle "Новая заявка\n(диалог)" as new
+rectangle "Карточка ремонта" as repair
+rectangle "Результат работ\n(диалог)" as finish
+rectangle "Потребность в снабжение\n(диалог)" as purchase
+maintenance --> assets
+maintenance --> rooms
+maintenance --> new
+maintenance --> repair
+repair --> finish
+repair --> purchase
+@enduml
+
+@startuml R06
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+top to bottom direction
+rectangle "Заявки на закупку" as requests
+rectangle "Заказы поставщикам" as orders
+rectangle "Склад" as inventory
+rectangle "Новая потребность\n(диалог)" as new
+rectangle "Карточка заявки" as request
+rectangle "Решение\n(диалог)" as decision
+rectangle "Заказ поставщику\n(диалог)" as order
+rectangle "Частичная приёмка\n(диалог)" as receive
+requests --> orders
+requests --> inventory
+requests --> new
+requests --> request
+request --> decision
+request --> order
+orders --> receive
+receive --> orders
+rectangle "Новая складская позиция" as item
+inventory --> item
+@enduml
+
+@startuml R07
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+rectangle "Платежи" as payments
+rectangle "Счета гостей" as folios
+rectangle "Ночной аудит" as night_audit
+rectangle "Карточка счёта" as folio
+rectangle "Оплата / возврат\n(диалог)" as pay
+rectangle "Проверка и закрытие дня\n(диалог)" as close
+payments --> folios
+payments --> night_audit
+folios --> folio
+folio --> pay
+night_audit --> close
+close --> night_audit
+@enduml
+
+@startuml R08
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+rectangle "Гостиницы" as hotels
+rectangle "Отчётность" as reports
+hotels --> reports
+@enduml
+
+@startuml R09
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+rectangle "Пользователи и роли" as users
+rectangle "Интеграции" as integrations
+rectangle "Журнал действий" as events
+rectangle "Новый сотрудник\n(диалог)" as new
+users --> integrations
+users --> events
+users --> new
+rectangle "Блокировка или активация" as status
+users --> status
+@enduml
+
+@startuml A01
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+rectangle "Браузер\nHTML, CSS и JavaScript" as browser
+rectangle "FastAPI\nАутентификация, команды, отчёты" as web
+rectangle "Предметные операции\noperations.py" as ops
+rectangle "Repository и пул Psycopg\ndatabase.py" as repo
+database "PostgreSQL\nhotel_labs и app_security" as db
+browser --> web
+web --> ops
+ops --> repo
+repo --> db
+@enduml
+
+@startuml A02
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+participant "Форма\napi.js" as UI
+participant "FastAPI\napp.py" as API
+participant "execute_command\noperations.py" as OP
+database "PostgreSQL" as DB
+UI -> API : POST /api/commands/new-group\nданные и request_id
+API -> DB : BEGIN; проверка сессии и роли
+API -> OP : execute_command(...)
+OP -> DB : блокировка request_id\nпоиск сохранённого результата
+note over OP, DB
+Повтор подтверждённой команды возвращает
+прежний результат без повторных записей
+end note
+OP -> DB : блокировка гостиницы\nпроверка номеров и вместимости
+OP -> DB : INSERT reservations\nINSERT reservation_rooms\nINSERT reservation_guests
+alt Все записи допустимы
+ DB --> API : COMMIT
+ API -> DB : SELECT актуальных данных
+ API --> UI : 200, подтверждённый результат\nstate или refreshRequired
+ UI -> UI : открыть карточку группы
+else Пересечение дат или нарушение правила
+ DB --> API : ROLLBACK всей операции
+ API --> UI : 400 / 409, причина отказа
+ UI -> UI : сохранить форму и показать ошибку
+end
+@enduml
+
+@startuml A03
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+left to right direction
+database "Издатель\nPostgreSQL 18" as pub
+rectangle "Публикация каталога\nhotels, service_catalog" as catalog
+rectangle "Логический слот\npgoutput" as slot
+database "Подписчик\nPostgreSQL 18" as sub
+pub --> catalog
+catalog --> slot
+slot --> sub
+@enduml
+
+@startuml U01
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+left to right direction
+skinparam packageStyle rectangle
+actor "Гость" as guest
+actor "Корпоративный заказчик\nили турагент" as agent
+actor "Стойка" as desk
+rectangle "АИС сети гостиниц" {
+  usecase "UC-01\nЗарегистрироваться" as u1
+  usecase "UC-02\nНайти свободные номера" as u2
+  usecase "UC-03\nЗабронировать номер" as u3
+  usecase "UC-04\nУправлять бронированием" as u4
+  usecase "UC-05\nОформить групповое/корпоративное\nбронирование" as u5
+  usecase "UC-06\nЗаказать дополнительную услугу" as u6
+  usecase "UC-07\nПросмотреть историю\nпроживания и лояльность" as u7
+  usecase "UC-08\nОставить отзыв / подать жалобу" as u8
+}
+guest -- u1
+guest -- u2
+guest -- u3
+guest -- u4
+agent -- u5
+desk -- u5
+guest -- u6
+guest -- u7
+guest -- u8
+@enduml
+
+@startuml U02
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+left to right direction
+skinparam packageStyle rectangle
+actor "Стойка" as desk
+actor "Служба\nмиграционного учёта" as migration
+actor "Служба\nномерного фонда" as clean
+actor "Инженер" as engineer
+actor "Исполнитель услуги" as staff
+rectangle "АИС сети гостиниц" {
+  usecase "UC-09\nОформить заезд" as u9
+  usecase "UC-10\nОформить выезд и\nзакрыть счёт гостя" as u10
+  usecase "UC-11\nПередать сведения о\nгосте в миграционный учёт" as u11
+  usecase "UC-12\nОбновить статусы номеров" as u12
+  usecase "UC-13\nВыполнить и зафиксировать\nуборку номера" as u13
+  usecase "UC-14\nОбработать заявку на ремонт" as u14
+  usecase "UC-15\nЗафиксировать ущерб гостя" as u15
+  usecase "UC-16\nЗарегистрировать оказание\nдополнительной услуги" as u16
+}
+desk -- u9
+desk -- u10
+migration -- u11
+desk -- u11
+desk -- u12
+clean -- u12
+clean -- u13
+engineer -- u14
+desk -- u15
+staff -- u16
+@enduml
+
+@startuml U03
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+left to right direction
+skinparam packageStyle rectangle
+actor "Менеджер" as manager
+actor "Бухгалтер" as cash
+actor "Управляющий сетью" as network
+actor "Планировщик" as scheduler
+rectangle "АИС сети гостиниц" {
+  usecase "UC-17\nУправлять номерным фондом" as u17
+  usecase "UC-18\nУправлять динамическим\nценообразованием" as u18
+  usecase "UC-19\nПринять оплату и\nсформировать чек" as u19
+  usecase "UC-20\nПровести ночной аудит" as u20
+  usecase "UC-21\nСформировать отчётность\nпо гостинице и сети" as u21
+}
+manager -- u17
+manager -- u18
+cash -- u19
+cash -- u20
+scheduler -- u20
+manager -- u21
+network -- u21
+@enduml
+
+@startuml U04
+hide circle
+hide empty members
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam dpi 160
+skinparam nodesep 42
+skinparam ranksep 45
+skinparam roundcorner 0
+skinparam defaultFontName Arial
+skinparam defaultFontSize 15
+left to right direction
+skinparam packageStyle rectangle
+actor "Снабженец" as buyer
+actor "Кладовщик" as store
+actor "Поставщик" as supplier
+actor "Канал продаж" as ota
+actor "Администратор" as admin
+rectangle "АИС сети гостиниц" {
+  usecase "UC-22\nСоздать заявку на закупку" as u22
+  usecase "UC-23\nОформить закупку" as u23
+  usecase "UC-24\nПринять поставку и\nобновить складские остатки" as u24
+  usecase "UC-25\nСинхронизировать\nс каналами продаж" as u25
+  usecase "UC-26\nУправлять учётными\nзаписями и правами доступа" as u26
+}
+buyer -- u22
+buyer -- u23
+supplier -- u23
+buyer -- u24
+store -- u24
+ota -- u25
+admin -- u26
+@enduml

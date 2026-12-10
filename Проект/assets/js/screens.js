@@ -87,6 +87,9 @@ function render() {
                             <small>${ROLES[role].title}</small>
                         </span>
                     </div>
+                    ${(account.roles || []).filter((key) => key !== role).map((key) =>
+                        button(ROLES[key].title, "switch-role", key, "navlink"),
+                    ).join("")}
                     ${button(ico("log-out") + " Выйти", "logout", "", "navlink")}
                 </div>
             </aside>
@@ -578,8 +581,23 @@ function bookingScreen(booking) {
                 <div class="section-space">
                     ${can("guest") ? compactBill(booking) : link("Счёт гостя", "folio/" + booking.id)}
                 </div>
-            `,
+            ` + serviceCompletionPanel(booking),
     };
+}
+
+function serviceCompletionPanel(booking) {
+    if (!can("reception")) return "";
+    const orders = state.serviceOrders.filter((order) => order.booking === booking.id);
+    if (!orders.length) return "";
+    return panel("Заказанные услуги", table(["Услуга", "Количество", "Статус", "Действие"],
+        orders.map((order) => tableRow(
+            escapeHtml(state.services.find((service) => service.id === order.service)?.name || order.id),
+            order.quantity,
+            badge(order.status),
+            ["NEW", "IN_PROGRESS"].includes(order.status)
+                ? button("Подтвердить оказание", "complete-service", order.id, "sm")
+                : "",
+        ))));
 }
 
 function bookingEditScreen(booking) {

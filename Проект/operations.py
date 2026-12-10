@@ -7,7 +7,7 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal
 
-from database import ROLE_CODES, hotel_access, passwords, require_role
+from database import ROLE_CODES, hotel_access, operation_actor, passwords
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from psycopg.types.json import Jsonb
@@ -308,6 +308,7 @@ INPUT_MODELS = {
     "close-day": CloseDayData,
     "profile": ProfileData,
     "service": ServiceData,
+    "complete-service": InputData,
     "damage": DamageData,
     "room-status": RoomStatusData,
     "new-cleaning": CleaningData,
@@ -353,7 +354,7 @@ def validate_command(action, data):
 def execute_command(repo, user, action, value, data, request_id):
     if action not in ROLES:
         fail("Операция не найдена", 404)
-    require_role(user, *ROLES[action])
+    user = operation_actor(user, *ROLES[action])
     data = validate_command(action, data)
     canonical = json.dumps(
         {"action": action, "id": value, "data": jsonable_encoder(data)},
@@ -368,7 +369,10 @@ def execute_command(repo, user, action, value, data, request_id):
         AND actor_user_id=%s AND details->>'request_id'=%s ORDER BY event_id DESC LIMIT 1""",
         (user["user_id"], str(request_id)),
     )
+    authorization = {"role": user["role"], "hotels": user["hotels"]}
     if previous:
+        if previous["details"].get("authorization", authorization) != authorization:
+            fail("Права на ранее выполненную операцию изменились", 403)
         if previous["details"]["hash"] != digest:
             fail("Этот идентификатор уже использован для другой операции", 409)
         return previous["details"]["result"]
@@ -380,7 +384,8 @@ def execute_command(repo, user, action, value, data, request_id):
             VALUES(%s,'ui_command','COMMAND',%s)""",
             (
                 user["user_id"],
-                Jsonb({"request_id": str(request_id), "hash": digest, "result": result}),
+                Jsonb({"request_id": str(request_id), "hash": digest, "result": result,
+                       "authorization": authorization}),
             ),
         )
     return result
@@ -1247,6 +1252,7 @@ ROLES = {
     "profile": ["guest"],
     "damage": ["reception"],
     "service": ["guest"],
+    "complete-service": ["reception"],
     "room-status": ["manager", "housekeeping"],
     "new-cleaning": ["housekeeping"],
     "cleaning-status": ["housekeeping"],
@@ -1278,7 +1284,6 @@ def room_scope(repo, user, value):
 def dispatch(repo, user, action, value, data, request_id):
     if action not in ROLES:
         fail("Операция не найдена", 404)
-    require_role(user, *ROLES[action])
     repo.actor(user["user_id"])
     if action == "new-booking":
         return create_booking(repo, user, data, value, request_id)
@@ -1345,6 +1350,22 @@ def dispatch(repo, user, action, value, data, request_id):
                 service["price"],
             ),
         )
+    elif action == "complete-service":
+        order_id = identifier(value, "SO")
+        order = repo.one(
+            "SELECT reservation_room_id FROM service_orders WHERE service_order_id=%s", (order_id,)
+        )
+        if not order:
+            fail("Заказ услуги не найден", 404)
+        row = booking(repo, user, f"BR-{order['reservation_room_id']}", True)
+        updated = repo.execute(
+            """UPDATE service_orders SET status='COMPLETED'
+            WHERE service_order_id=%s AND status IN ('REQUESTED','IN_PROGRESS')""",
+            (order_id,),
+        )
+        if not updated.rowcount:
+            fail("Заказ услуги уже завершён или отменён", 409)
+        return {"target": f"booking/BR-{row['reservation_room_id']}", "message": "Услуга оказана"}
     elif action == "damage":
         row = booking(repo, user, value, True)
         if row["folio_status"] != "OPEN" or row["status"] in ["CANCELLED", "NO_SHOW"]:
@@ -1581,6 +1602,7 @@ def dispatch(repo, user, action, value, data, request_id):
         hotel = repo.scalar("SELECT hotel_id FROM hotels WHERE name=%s", (data.get("hotel"),))
         if data.get("hotel") != "Вся сеть" and not hotel:
             fail("Гостиница не найдена")
+        hotel_access(user, hotel)
         uid = repo.scalar(
             "INSERT INTO users(full_name,email,user_kind,password_hash) VALUES(%s,%s,'STAFF',%s) RETURNING user_id",
             (text(data, "name", 100), email(data.get("email")), passwords.hash(password)),
@@ -1593,6 +1615,14 @@ def dispatch(repo, user, action, value, data, request_id):
         uid = identifier(value, "U")
         if uid == user["user_id"]:
             fail("Нельзя заблокировать свою учётную запись")
+        if user["hotels"] is not None:
+            assignments = repo.all(
+                "SELECT hotel_id FROM role_assignments WHERE user_id=%s AND revoked_at IS NULL", (uid,)
+            )
+            if not assignments:
+                fail("Нет доступа к этой учётной записи", 403)
+            for assignment in assignments:
+                hotel_access(user, assignment["hotel_id"])
         active = repo.scalar(
             "UPDATE users SET active=NOT active WHERE user_id=%s RETURNING active", (uid,)
         )
@@ -1677,31 +1707,27 @@ def save_tariff(repo, user, value, data):
         )
     start = calendar_date(repo, hotel)
     version = repo.one(
-        "SELECT * FROM tariff_versions WHERE tariff_id=%s AND valid_from<=%s AND valid_to>%s FOR UPDATE",
+        "SELECT * FROM tariff_versions WHERE tariff_id=%s AND superseded_at IS NULL AND valid_from<=%s AND valid_to>%s FOR UPDATE",
         (tid, start, start),
     )
+    end = version["valid_to"] if version else repo.scalar(
+        """SELECT min(valid_from) FROM tariff_versions
+        WHERE tariff_id=%s AND superseded_at IS NULL AND valid_from>%s""",
+        (tid, start),
+    ) or date(2100, 1, 1)
     if version and version["valid_from"] == start:
         repo.execute(
-            "UPDATE tariff_versions SET nightly_price=%s,changed_by=%s,pricing_policy=%s WHERE version_id=%s",
-            (price, user["user_id"], Jsonb(rules), version["version_id"]),
+            "UPDATE tariff_versions SET superseded_at=statement_timestamp() WHERE version_id=%s",
+            (version["version_id"],),
         )
-    else:
-        end = version["valid_to"] if version else date(2100, 1, 1)
-        if version:
-            repo.execute(
-                "UPDATE tariff_versions SET valid_to=%s WHERE version_id=%s",
-                (start, version["version_id"]),
-            )
+    elif version:
         repo.execute(
-            "INSERT INTO tariff_versions(tariff_id,valid_from,valid_to,nightly_price,changed_by,pricing_policy,change_reason) VALUES(%s,%s,%s,%s,%s,%s,%s)",
-            (
-                tid,
-                start,
-                end,
-                price,
-                user["user_id"],
-                Jsonb(rules),
-                "Изменение тарифа через интерфейс",
-            ),
+            "UPDATE tariff_versions SET valid_to=%s WHERE version_id=%s",
+            (start, version["version_id"]),
         )
+    repo.execute(
+        """INSERT INTO tariff_versions(tariff_id,valid_from,valid_to,nightly_price,
+        changed_by,pricing_policy,change_reason) VALUES(%s,%s,%s,%s,%s,%s,%s)""",
+        (tid, start, end, price, user["user_id"], Jsonb(rules), "Изменение тарифа через интерфейс"),
+    )
     return {"message": "Тариф и история изменения цены сохранены"}

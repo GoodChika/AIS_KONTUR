@@ -9,6 +9,7 @@ async function apiRequest(path, options = {}) {
         headers: {
             "Content-Type": "application/json",
             ...(csrfToken ? { "X-CSRF-Token": csrfToken } : {}),
+            ...(account ? { "X-Contour-Role": account.role } : {}),
             ...options.headers,
         },
     });

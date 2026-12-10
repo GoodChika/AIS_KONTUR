@@ -3,12 +3,11 @@ import sys
 # Не создаём служебные папки с байт-кодом внутри проекта.
 sys.dont_write_bytecode = True
 
+import hashlib
 import hmac
 import logging
-from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import date
-from time import monotonic
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -25,9 +24,10 @@ from database import (
     create_session,
     get_user,
     passwords,
+    operation_actor,
     pool,
     report,
-    require_role,
+    select_role,
     session_user,
     snapshot,
     token_hash,
@@ -39,6 +39,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from operations import email, execute_command, fail, preview, record_check
 from pydantic import BaseModel, ConfigDict, Field
+from psycopg.types.json import Jsonb
 
 # Формат запросов браузера
 
@@ -64,9 +65,6 @@ class Command(BaseModel):
 
 
 # HTTP-запросы и выдача интерфейса
-
-failures = defaultdict(deque)
-
 
 @asynccontextmanager
 async def lifespan(app):
@@ -125,7 +123,8 @@ def current(repo, request, write=False):
     user = session_user(repo, request.cookies.get("contour_session"))
     if write and not hmac.compare_digest(request.headers.get("X-CSRF-Token", ""), user["csrf"]):
         fail("Проверка безопасности запроса не пройдена. Обновите страницу", 403)
-    return user
+    role = request.headers.get("X-Contour-Role")
+    return select_role(user, role) if role else user
 
 
 @app.get("/api/health")
@@ -146,27 +145,47 @@ def health():
 
 @app.post("/api/auth/login")
 def login(body: Login, request: Request, response: Response):
-    key = (request.client.host, body.email.strip().lower())
-    now = monotonic()
-    while failures[key] and failures[key][0] < now - 60:
-        failures[key].popleft()
-    if len(failures[key]) >= 8:
-        fail("Слишком много попыток. Повторите через минуту", 429)
+    address = request.client.host if request.client else ""
+    key = hashlib.sha256(f"{address}\0{body.email.strip().lower()}".encode()).hexdigest()
+    error = None
     with transaction() as repo:
-        try:
-            user = authenticate(repo, body.email, body.password)
-        except HTTPException:
-            failures[key].append(now)
-            raise
-        failures.pop(key, None)
-        old = request.cookies.get("contour_session")
-        if old:
-            repo.execute(
-                "UPDATE app_security.sessions SET revoked_at=now() WHERE token_hash=%s",
-                (token_hash(old),),
-            )
-        token, csrf = create_session(repo, user["user_id"])
-        result = {"account": account_dto(repo, user), "csrf": csrf}
+        repo.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("login:" + key,))
+        failures = repo.scalar(
+            """SELECT count(*) FROM audit_events
+            WHERE entity_type='authentication' AND details->>'key'=%s AND action='LOGIN_FAILURE'
+              AND occurred_at > greatest(
+                  statement_timestamp() - interval '1 minute',
+                  (SELECT max(occurred_at) FROM audit_events
+                    WHERE entity_type='authentication' AND details->>'key'=%s AND action='LOGIN_SUCCESS')
+              )""", (key, key),
+        )
+        user = None
+        if failures >= 5:
+            event = "LOGIN_BLOCKED"
+            error = HTTPException(429, "Слишком много попыток. Повторите через минуту",
+                                  headers={"Retry-After": "60"})
+        else:
+            try:
+                user = authenticate(repo, body.email, body.password)
+            except HTTPException as exc:
+                error = exc
+                event = "LOGIN_FAILURE"
+            else:
+                event = "LOGIN_SUCCESS"
+        repo.execute(
+            """INSERT INTO audit_events(actor_user_id,entity_type,action,details,occurred_at)
+            VALUES(%s,'authentication',%s,%s,statement_timestamp())""",
+            (user["user_id"] if user else None, event, Jsonb({"key": key})),
+        )
+        if user:
+            old = request.cookies.get("contour_session")
+            if old:
+                repo.execute("UPDATE app_security.sessions SET revoked_at=now() WHERE token_hash=%s",
+                             (token_hash(old),))
+            token, csrf = create_session(repo, user["user_id"])
+            result = {"account": account_dto(repo, user), "csrf": csrf}
+    if error:
+        raise error
     response.set_cookie(
         "contour_session",
         token,
@@ -215,7 +234,7 @@ def register(body: Registration, response: Response):
 
 @app.get("/api/auth/me")
 def me(request: Request):
-    with transaction(readonly=True) as repo:
+    with transaction() as repo:
         user = current(repo, request)
         return {"account": account_dto(repo, user), "csrf": user["csrf"]}
 
@@ -234,7 +253,7 @@ def logout(request: Request, response: Response):
 
 @app.get("/api/state")
 def state(request: Request):
-    with transaction(readonly=True) as repo:
+    with transaction() as repo:
         user = current(repo, request)
         return {"state": snapshot(repo, user, preview), "account": account_dto(repo, user)}
 
@@ -250,7 +269,7 @@ def command(action: str, body: Command, request: Request):
         )
     # Запись уже подтверждена. Ошибка чтения не должна сообщать, что операция не выполнена.
     try:
-        with transaction(readonly=True) as repo:
+        with transaction() as repo:
             user = current(repo, request)
             return {
                 **result,
@@ -266,8 +285,7 @@ def command(action: str, body: Command, request: Request):
 @app.post("/api/audits/{day_id}/check")
 def check_audit(day_id: str, body: Command, request: Request):
     with transaction() as repo:
-        user = current(repo, request, True)
-        require_role(user, "accountant")
+        user = operation_actor(current(repo, request, True), "accountant")
         repo.actor(user["user_id"])
         _, result = record_check(repo, user, day_id, body.data.get("actualCash"))
         return result
@@ -283,9 +301,8 @@ def reports(start: str, end: str, request: Request):
             raise ValueError()
     except ValueError:
         fail("Проверьте период отчёта")
-    with transaction(readonly=True) as repo:
-        user = current(repo, request)
-        require_role(user, "manager", "network")
+    with transaction() as repo:
+        user = operation_actor(current(repo, request), "manager", "network")
         return {"hotels": report(repo, user, first, last), "start": first, "end": last}
 
 

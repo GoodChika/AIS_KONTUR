@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict UikmtpIU8azJ3GnaceSZqzTobB9Kc3oiCkYS9EWdzbPICez5XFGJ7BpIW56liEJ
+\restrict rnsYPKGI1TzWgB3lEib0m7NSeJgulTUZE0aTxJrxC2go9vTbhIbbcqzQQ9LIH80
 
 -- Dumped from database version 18.4
 -- Dumped by pg_dump version 18.4
@@ -76,7 +76,7 @@ BEGIN
     WHERE x->>'date'=p_day::text LIMIT 1;
   IF nightly IS NULL THEN
    SELECT nightly_price INTO nightly FROM tariff_versions
-    WHERE tariff_id=stay_row.tariff_id AND valid_from<=p_day AND valid_to>p_day
+    WHERE tariff_id=stay_row.tariff_id AND superseded_at IS NULL AND valid_from<=p_day AND valid_to>p_day
     LIMIT 1;
   END IF;
   IF nightly IS NULL THEN
@@ -725,6 +725,59 @@ END $$;
 
 
 --
+-- Name: trg_service_completion(); Type: FUNCTION; Schema: hotel_labs; Owner: -
+--
+
+CREATE FUNCTION hotel_labs.trg_service_completion() RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'hotel_labs', 'public'
+    AS $$
+DECLARE
+    amount numeric(14,2);
+BEGIN
+    IF NEW.status <> 'COMPLETED' THEN
+        RETURN NEW;
+    END IF;
+    IF TG_WHEN = 'BEFORE' THEN
+        NEW.completed_at := coalesce(NEW.completed_at, statement_timestamp());
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' AND OLD.status = 'COMPLETED' THEN
+        RETURN NEW;
+    END IF;
+    amount := round(NEW.quantity * NEW.unit_price, 2);
+    IF amount = 0 THEN
+        RETURN NEW;
+    END IF;
+    INSERT INTO folio_entries
+        (folio_id, operation_kind, signed_amount, currency, service_date, service_order_id, reason, posted_by)
+    SELECT f.folio_id, 'SERVICE', amount, f.currency,
+        (NEW.completed_at AT TIME ZONE h.timezone)::date,
+        NEW.service_order_id, 'Оказание дополнительной услуги',
+        coalesce(nullif(current_setting('hotel_labs.actor_id', true),'')::bigint, NEW.assigned_to)
+    FROM folios f
+    JOIN reservation_rooms rr USING (reservation_room_id)
+    JOIN rooms r USING (room_id)
+    JOIN hotels h USING (hotel_id)
+    WHERE f.reservation_room_id = NEW.reservation_room_id
+      AND NOT EXISTS (
+          SELECT 1 FROM folio_entries prior WHERE prior.operation_kind='SERVICE'
+            AND prior.service_order_id=NEW.service_order_id
+      )
+    ON CONFLICT (service_order_id) WHERE operation_kind='SERVICE' AND service_order_id IS NOT NULL
+    DO NOTHING;
+    IF NOT FOUND AND NOT EXISTS (
+        SELECT 1 FROM folio_entries
+        WHERE service_order_id=NEW.service_order_id AND operation_kind='SERVICE'
+    ) THEN
+        RAISE EXCEPTION 'По заказу услуги не найден folio';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: trg_service_hotel_check(); Type: FUNCTION; Schema: hotel_labs; Owner: -
 --
 
@@ -923,7 +976,8 @@ CREATE TABLE app_security.sessions (
     csrf_token text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     expires_at timestamp with time zone NOT NULL,
-    revoked_at timestamp with time zone
+    revoked_at timestamp with time zone,
+    last_seen_at timestamp with time zone
 );
 
 
@@ -1939,6 +1993,7 @@ CREATE TABLE hotel_labs.tariff_versions (
     pricing_policy jsonb DEFAULT '{}'::jsonb NOT NULL,
     change_reason text DEFAULT 'Плановое изменение'::text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    superseded_at timestamp with time zone,
     CONSTRAINT tariff_versions_check CHECK ((valid_to > valid_from)),
     CONSTRAINT tariff_versions_nightly_price_check CHECK ((nightly_price >= (0)::numeric)),
     CONSTRAINT tariff_versions_pricing_policy_check CHECK ((jsonb_typeof(pricing_policy) = 'object'::text))
@@ -2528,7 +2583,7 @@ ALTER TABLE ONLY hotel_labs.suppliers
 --
 
 ALTER TABLE ONLY hotel_labs.tariff_versions
-    ADD CONSTRAINT tariff_version_no_overlap EXCLUDE USING gist (tariff_id WITH =, daterange(valid_from, valid_to, '[)'::text) WITH &&);
+    ADD CONSTRAINT tariff_version_no_overlap EXCLUDE USING gist (tariff_id WITH =, daterange(valid_from, valid_to, '[)'::text) WITH &&) WHERE ((superseded_at IS NULL));
 
 
 --
@@ -2577,6 +2632,13 @@ ALTER TABLE ONLY hotel_labs.users
 
 ALTER TABLE ONLY hotel_labs.users
     ADD CONSTRAINT users_pkey PRIMARY KEY (user_id);
+
+
+--
+-- Name: ix_audit_auth_key; Type: INDEX; Schema: hotel_labs; Owner: -
+--
+
+CREATE INDEX ix_audit_auth_key ON hotel_labs.audit_events USING btree (((details ->> 'key'::text)), occurred_at DESC) WHERE (entity_type = 'authentication'::text);
 
 
 --
@@ -2980,6 +3042,20 @@ CREATE TRIGGER purchase_request_guard BEFORE INSERT OR UPDATE OF lines, hotel_id
 --
 
 CREATE TRIGGER reservation_guest_limit BEFORE INSERT OR UPDATE OF reservation_room_id ON hotel_labs.reservation_guests FOR EACH ROW EXECUTE FUNCTION hotel_labs.trg_reservation_guest_limit();
+
+
+--
+-- Name: service_orders service_completion_charge; Type: TRIGGER; Schema: hotel_labs; Owner: -
+--
+
+CREATE TRIGGER service_completion_charge AFTER INSERT OR UPDATE OF status ON hotel_labs.service_orders FOR EACH ROW EXECUTE FUNCTION hotel_labs.trg_service_completion();
+
+
+--
+-- Name: service_orders service_completion_timestamp; Type: TRIGGER; Schema: hotel_labs; Owner: -
+--
+
+CREATE TRIGGER service_completion_timestamp BEFORE INSERT OR UPDATE OF status ON hotel_labs.service_orders FOR EACH ROW EXECUTE FUNCTION hotel_labs.trg_service_completion();
 
 
 --
@@ -3552,22 +3628,11 @@ ALTER TABLE ONLY hotel_labs.tariffs
 
 
 --
--- Name: PROCEDURE open_operational_day(IN p_hotel_id bigint, IN p_business_date date, INOUT p_day_id bigint); Type: ACL; Schema: hotel_labs; Owner: -
---
-
-REVOKE ALL ON PROCEDURE hotel_labs.open_operational_day(IN p_hotel_id bigint, IN p_business_date date, INOUT p_day_id bigint) FROM PUBLIC;
-
-
---
--- Name: PROCEDURE release_hotel_holds(IN p_hotel_id bigint, INOUT p_released_rooms integer); Type: ACL; Schema: hotel_labs; Owner: -
---
-
-REVOKE ALL ON PROCEDURE hotel_labs.release_hotel_holds(IN p_hotel_id bigint, INOUT p_released_rooms integer) FROM PUBLIC;
-
-
---
 -- PostgreSQL database dump complete
 --
 
-\unrestrict UikmtpIU8azJ3GnaceSZqzTobB9Kc3oiCkYS9EWdzbPICez5XFGJ7BpIW56liEJ
+REVOKE EXECUTE ON PROCEDURE hotel_labs.open_operational_day(bigint, date, bigint) FROM PUBLIC;
+REVOKE EXECUTE ON PROCEDURE hotel_labs.release_hotel_holds(bigint, integer) FROM PUBLIC;
+
+\unrestrict rnsYPKGI1TzWgB3lEib0m7NSeJgulTUZE0aTxJrxC2go9vTbhIbbcqzQQ9LIH80
 

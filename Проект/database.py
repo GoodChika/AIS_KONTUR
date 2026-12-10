@@ -22,7 +22,6 @@ COOKIE_SECURE = False
 
 
 def stored_connection():
-    """Учётные данные хранятся Windows, а не в исходниках или архиве."""
     if os.name != "nt":
         return ""
     import ctypes
@@ -106,7 +105,6 @@ class Repository:
         self.execute("SELECT set_config('hotel_labs.actor_id', %s, true)", (str(user_id),))
 
     def lock_hotel(self, hotel_id):
-        # Все изменения размещения и аудит одной гостиницы используют один порядок блокировок.
         self.execute("SELECT pg_advisory_xact_lock(7007, %s::integer)", (hotel_id,))
 
 
@@ -156,15 +154,19 @@ def get_user(repo, user_id):
     valid = [a for a in assignments if a["role_code"] in ROLE_KEYS]
     if not valid:
         raise HTTPException(403, "У учётной записи нет действующей роли")
-    selected = valid[0]["role_code"]
-    scope = [a for a in valid if a["role_code"] == selected]
-    user["role"] = ROLE_KEYS[selected]
-    user["hotels"] = (
-        None
-        if any(a["hotel_id"] is None for a in scope)
-        else sorted({a["hotel_id"] for a in scope})
-    )
-    return user
+    scopes = {}
+    for assignment in valid:
+        role = ROLE_KEYS[assignment["role_code"]]
+        hotel = assignment["hotel_id"]
+        hotels = scopes.setdefault(role, set())
+        if hotel is None:
+            scopes[role] = None
+        elif hotels is not None:
+            hotels.add(hotel)
+    user["role_scopes"] = {
+        role: None if hotels is None else sorted(hotels) for role, hotels in scopes.items()
+    }
+    return select_role(user, next(iter(scopes)))
 
 
 def authenticate(repo, email, password):
@@ -194,11 +196,38 @@ def create_session(repo, user_id):
     return token, csrf
 
 
+def select_role(user, role):
+    if role not in user["role_scopes"]:
+        raise HTTPException(403, "У учётной записи нет выбранной роли")
+    return {**user, "role": role, "hotels": user["role_scopes"][role]}
+
+
+def operation_actor(user, *roles):
+    scopes = user["role_scopes"]
+    granted = [role for role in scopes if role in roles]
+    if not granted:
+        raise HTTPException(403, "Операция недоступна для вашей роли")
+    selected = user["role"]
+    if selected == "guest" and "guest" in granted:
+        return select_role(user, "guest")
+    staff = [role for role in granted if role != "guest"]
+    if not staff:
+        return select_role(user, "guest")
+    allowed = [scopes[role] for role in staff]
+    hotels = None if any(scope is None for scope in allowed) else sorted(
+        {hotel for scope in allowed for hotel in scope}
+    )
+    return {**user, "role": selected if selected in staff else staff[0], "hotels": hotels}
+
+
 def session_user(repo, token):
     if not token:
         raise HTTPException(401, "Войдите в систему")
     session = repo.one(
-        "SELECT user_id,csrf_token FROM app_security.sessions WHERE token_hash=%s AND expires_at>now() AND revoked_at IS NULL",
+        """UPDATE app_security.sessions SET last_seen_at=statement_timestamp()
+        WHERE token_hash=%s AND revoked_at IS NULL AND expires_at > statement_timestamp()
+          AND coalesce(last_seen_at,created_at) > statement_timestamp() - interval '30 minutes'
+        RETURNING user_id,csrf_token""",
         (token_hash(token),),
     )
     if not session:
@@ -206,11 +235,6 @@ def session_user(repo, token):
     user = get_user(repo, session["user_id"])
     user["csrf"] = session["csrf_token"]
     return user
-
-
-def require_role(user, *roles):
-    if user["role"] not in roles:
-        raise HTTPException(403, "Операция недоступна для вашей роли")
 
 
 def hotel_access(user, hotel_id):
@@ -268,6 +292,7 @@ def account_dto(repo, user):
         "email": user["email"],
         "phone": user["phone"] or "",
         "role": user["role"],
+        "roles": list(user["role_scopes"]),
         "hotel": "Вся сеть"
         if user["hotels"] is None
         else ", ".join(
@@ -696,7 +721,14 @@ def snapshot(repo, user, audit_preview):
             )
     if role in ["admin", "guest"]:
         users = (
-            repo.all("SELECT user_id,full_name,email,phone,active FROM users ORDER BY user_id")
+            repo.all(
+                """SELECT u.user_id,u.full_name,u.email,u.phone,u.active FROM users u
+                WHERE %s OR (
+                    EXISTS (SELECT 1 FROM role_assignments a WHERE a.user_id=u.user_id AND a.revoked_at IS NULL)
+                    AND NOT EXISTS (SELECT 1 FROM role_assignments a WHERE a.user_id=u.user_id
+                        AND a.revoked_at IS NULL AND (a.hotel_id IS NULL OR NOT (a.hotel_id=ANY(%s))))
+                ) ORDER BY u.user_id""", (scope is None, scope or []),
+            )
             if role == "admin"
             else [user]
         )
@@ -728,7 +760,9 @@ def snapshot(repo, user, audit_preview):
                 "object": f"{r['entity_type']}:{r['entity_id']}",
             }
             for r in repo.all(
-                "SELECT e.*,u.full_name FROM audit_events e LEFT JOIN users u ON u.user_id=e.actor_user_id ORDER BY event_id DESC LIMIT 200"
+                """SELECT e.*,u.full_name FROM audit_events e LEFT JOIN users u ON u.user_id=e.actor_user_id
+                WHERE %s OR e.hotel_id=ANY(%s) ORDER BY event_id DESC LIMIT 200""",
+                (scope is None, scope or []),
             )
         ]
         state["integrations"] = [
@@ -740,7 +774,7 @@ def snapshot(repo, user, audit_preview):
                 "queue": r["pending_count"],
                 "last": r["last_success"].isoformat() if r["last_success"] else "Обмена не было",
             }
-            for r in repo.all("SELECT * FROM v_integration_health ORDER BY provider")
+            for r in (repo.all("SELECT * FROM v_integration_health ORDER BY provider") if scope is None else [])
         ]
     if role == "reception":
         state["contracts"] = ["Без договора"] + [

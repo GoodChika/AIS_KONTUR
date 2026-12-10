@@ -81,6 +81,15 @@ async function handleAction(action, value, element) {
             updateAuditResults(result);
             return;
         }
+        case "switch-role":
+            applyResponse(await apiRequest("/api/state", { headers: { "X-Contour-Role": value } }));
+            closeDialog();
+            filters.bookingStatus = "all";
+            navigate();
+            return;
+        case "complete-service":
+            await performCommand("complete-service", value, {});
+            return;
         case "toggle-user":
             await performCommand("toggle-user", value, {});
             return;
