@@ -162,6 +162,10 @@ class BookingData(InputData):
     room: RecordId | None = None
 
 
+class ExtensionData(InputData):
+    checkout: date
+
+
 class GroupData(InputData):
     name: Name
     contact: Name
@@ -300,6 +304,7 @@ class TariffData(InputData):
 INPUT_MODELS = {
     "new-booking": BookingData,
     "edit-booking": BookingData,
+    "extend-stay": ExtensionData,
     "new-group": GroupData,
     "payment": PaymentData,
     "refund": RefundData,
@@ -440,18 +445,23 @@ def room_and_tariff(repo, user, room_id, start, end, people):
         fail("Номер выведен из продажи", 409)
     if people > row["capacity"]:
         fail("Количество гостей превышает вместимость номера")
-    prices = []
+    row["prices"], row["total"] = price_nights(start, end, row)
+    return row
+
+
+def price_nights(start, end, tariff, versions=()):
+    prices, total = [], Decimal(0)
     for index in range((end - start).days):
         day = start + timedelta(days=index)
-        rules = row["sales_rules"]
-        price = row["base_price"]
-        if rules.get("seasonFrom") and rules["seasonFrom"] <= day.isoformat() <= rules.get(
-            "seasonTo", ""
-        ):
+        label = day.isoformat()
+        version = next((v for v in versions if v["valid_from"] <= day < v["valid_to"]), None)
+        price = version["nightly_price"] if version else tariff["base_price"]
+        rules = (version["pricing_policy"] if version else None) or tariff["sales_rules"]
+        if rules.get("seasonFrom") and rules["seasonFrom"] <= label <= rules.get("seasonTo", ""):
             price = number(rules["seasonPrice"], "сезонную цену")
-        prices.append({"date": day.isoformat(), "price": float(price)})
-    row["prices"], row["total"] = prices, sum(Decimal(str(p["price"])) for p in prices)
-    return row
+        total += price
+        prices.append({"date": label, "price": float(price)})
+    return prices, total
 
 
 def guest_user(repo, user, data):
@@ -569,6 +579,57 @@ def edit_booking(repo, user, value, data):
         ),
     )
     return {"target": "booking/" + value, "message": "Изменения сохранены"}
+
+
+def extend_stay(repo, user, value, data):
+    row = booking(repo, user, value, True)
+    rrid = row["reservation_room_id"]
+    stay_id = repo.scalar(
+        "SELECT stay_id FROM stays WHERE reservation_room_id=%s AND status='ACTIVE' FOR UPDATE",
+        (rrid,),
+    )
+    if row["status"] != "OCCUPIED" or not stay_id or row["folio_status"] != "OPEN":
+        fail("Продлить можно только активное проживание с открытым счётом", 409)
+
+    old_end = row["date_to"]
+    new_end = date.fromisoformat(data["checkout"])
+    if new_end <= old_end or new_end <= calendar_date(repo, row["hotel_id"]):
+        fail("Новая дата выезда должна быть позже текущей даты выезда и сегодняшней даты")
+    period(row["date_from"].isoformat(), data["checkout"])
+    if repo.scalar(
+        """SELECT 1 FROM operational_days
+        WHERE hotel_id=%s AND status='CLOSED' AND business_date >= %s AND business_date < %s""",
+        (row["hotel_id"], old_end, new_end),
+    ):
+        fail("Дополнительный период затрагивает уже закрытые операционные сутки", 409)
+
+    status = repo.scalar(
+        "SELECT operational_status FROM rooms WHERE room_id=%s FOR UPDATE", (row["room_id"],)
+    )
+    if status in ("MAINTENANCE", "OUT_OF_SERVICE"):
+        fail("Номер выведен из эксплуатации. Продление недоступно", 409)
+
+    tariff = repo.one("SELECT base_price,sales_rules FROM tariffs WHERE tariff_id=%s", (row["tariff_id"],))
+    versions = repo.all(
+        """SELECT valid_from,valid_to,nightly_price,pricing_policy FROM tariff_versions
+        WHERE tariff_id=%s AND superseded_at IS NULL AND valid_to>%s AND valid_from<%s""",
+        (row["tariff_id"], old_end, new_end),
+    )
+    prices, extra = price_nights(old_end, new_end, tariff, versions)
+    # GiST EXCLUDE проверяет пересечение при записи, в том числе с параллельной бронью.
+    repo.execute(
+        """UPDATE reservation_rooms SET date_to=%s,price_total=price_total+%s,
+        nightly_prices=nightly_prices||%s WHERE reservation_room_id=%s""",
+        (new_end, extra, Jsonb(prices), rrid),
+    )
+    repo.execute(
+        """INSERT INTO audit_events(hotel_id,actor_user_id,entity_type,entity_id,action,details)
+        VALUES(%s,%s,'reservation_rooms',%s,'EXTEND_STAY',%s)""",
+        (row["hotel_id"], user["user_id"], rrid,
+         Jsonb({"stay_id": stay_id, "old_checkout": old_end.isoformat(),
+                "new_checkout": new_end.isoformat(), "additional_amount": str(extra)})),
+    )
+    return {"target": f"booking/BR-{rrid}", "message": f"Проживание продлено до {new_end:%d.%m.%Y}"}
 
 
 def create_group(repo, user, data, request_id):
@@ -1088,6 +1149,8 @@ def preview(repo, user, day, actual=None):
             (p["price"] for p in row["nightly_prices"] if p["date"] == d.isoformat()),
             row["base_price"],
         )
+        if price == 0:
+            continue
         posted = bool(
             repo.scalar(
                 "SELECT 1 FROM folio_entries WHERE folio_id=%s AND operation_kind='LODGING' AND service_date=%s",
@@ -1243,6 +1306,7 @@ def close_day(repo, user, value, data):
 ROLES = {
     "new-booking": ["guest", "reception"],
     "edit-booking": ["guest", "reception"],
+    "extend-stay": ["reception"],
     "new-group": ["reception"],
     "cancel-booking": ["guest", "reception"],
     "check-in": ["reception"],
@@ -1289,6 +1353,8 @@ def dispatch(repo, user, action, value, data, request_id):
         return create_booking(repo, user, data, value, request_id)
     if action == "edit-booking":
         return edit_booking(repo, user, value, data)
+    if action == "extend-stay":
+        return extend_stay(repo, user, value, data)
     if action == "new-group":
         return create_group(repo, user, data, request_id)
     if action == "payment":

@@ -593,6 +593,7 @@ rectangle "Бронирование\n(диалог)" as new
 rectangle "Карточка брони" as booking
 rectangle "Изменение брони" as edit
 rectangle "Регистрация заезда" as in
+rectangle "Продление проживания\n(диалог)" as extend
 rectangle "Оформление выезда" as out
 rectangle "Ущерб\n(диалог)" as damage
 rectangle "Групповая форма\n(диалог)" as groupnew
@@ -608,6 +609,7 @@ new --> booking
 bookings --> booking
 booking --> edit
 booking --> in
+booking --> extend
 booking --> out
 out --> damage
 booking --> folio

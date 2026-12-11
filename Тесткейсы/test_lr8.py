@@ -1,10 +1,4 @@
-"""Интеграционные испытания веб-приложения и серверных процедур.
 
-LR8_ADMIN_DSN указывает административное соединение с тем же сервером.
-LR8_SOURCE_DB по умолчанию hotel_db. LR8_SQL_FILE позволяет восстановить
-обезличенный SQL вместо копирования существующей базы.
-Проверки меняют только отдельную тестовую базу и удаляют её при завершении.
-"""
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -479,6 +473,96 @@ def _():
 def _():
  r=req(None,'GET','/api/health',expected=200);check(r.headers.get('cache-control')=='no-store','API no-store');check(r.headers.get('x-content-type-options')=='nosniff','nosniff')
 
+@case('TC-182','Продление активного проживания и расчёт цены','FE-6 FR-2.2.6 FR-2.3.5 BR-3.5.1',
+      'UC-10: продление','Заезд оформлен, счёт открыт; две применимые версии тарифа',
+      'Две дополнительные ночи','Выбрать новую дату. Проверить цены, идентификаторы, права, журнал и повтор команды.',
+      'Даты и сумма изменены в исходном размещении. Заезд, счёт и прежние цены сохранены.')
+def _():
+ hotel=scalar("insert into hotels(name,address) values('Тест продления','Тестовый адрес') returning hotel_id")
+ category=scalar("insert into room_categories(hotel_id,name,capacity) values(%s,'Стандарт',2) returning category_id",(hotel,))
+ room=scalar("insert into rooms(hotel_id,category_id,room_number) values(%s,%s,'101') returning room_id",(hotel,category))
+ tariff=scalar("insert into tariffs(hotel_id,category_id,name,base_price) values(%s,%s,'Стандарт',4800) returning tariff_id",(hotel,category))
+ day_id=scalar('insert into operational_days(hotel_id,business_date) values(%s,%s) returning day_id',(hotel,TODAY))
+ first=TODAY-timedelta(days=1)
+ second=TODAY+timedelta(days=1)
+ end=TODAY+timedelta(days=2)
+ csrf['guest']=req('guest','POST','/api/auth/login',{'email':EMAILS['guest'],'password':PASSWORD},200).json()['csrf']
+ br=new_booking(room,TODAY,second)
+ data={'checkout':str(end)}
+ cmd('reception','extend-stay',br,data,403)
+ sql("insert into role_assignments(user_id,hotel_id,role_code) values(2,%s,'RECEPTIONIST')",(hotel,))
+ cmd('reception','extend-stay',br,data,409)
+ cmd('reception','check-in',br,{'documentType':'Паспорт РФ','documentNumber':'TEST-EXT-0001','verified':True})
+ # Имитируем наступление первоначальной даты выезда и сохраняем исходную цену.
+ sql("""update reservation_rooms set date_from=%s,date_to=%s,
+         nightly_prices=jsonb_build_array(jsonb_build_object('date',%s::date,'price',4800))
+         where reservation_room_id=%s""",(first,TODAY,first,rid(br)))
+ sql("update stays set checkin_details=jsonb_set(checkin_details,'{calendar_date}',to_jsonb(%s::date)) where reservation_room_id=%s",(first,rid(br)))
+ sql("""insert into tariff_versions(tariff_id,valid_from,valid_to,nightly_price,pricing_policy)
+        values(%s,%s,%s,5300,'{}'),(%s,%s,%s,6400,jsonb_build_object('seasonFrom',%s::date,'seasonTo',%s::date,'seasonPrice',6800))""",
+     (tariff,TODAY,second,tariff,second,end,second,second))
+ saved=sql("""select reservation_id,stay_id,folio_id,checked_in_at from reservation_rooms
+              join stays using(reservation_room_id) join folios using(reservation_room_id) where reservation_room_id=%s""",(rid(br),))
+ cmd('guest','extend-stay',br,data,403)
+ cmd('reception','extend-stay',br,{'checkout':str(TODAY)},400)
+ key=uuid.uuid4()
+ cmd('reception','extend-stay',br,data,200,key)
+ cmd('reception','extend-stay',br,data,200,key)
+ row=sql("""select reservation_id,stay_id,folio_id,checked_in_at,date_to,price_total,nightly_prices
+            from reservation_rooms join stays using(reservation_room_id) join folios using(reservation_room_id)
+            where reservation_room_id=%s""",(rid(br),))
+ check(row[:4]==saved and row[4:6]==(end,16900),'Исходные бронь, проживание и счёт; итог 16900 RUB')
+ check([(x['date'],x['price']) for x in row[6]]==[(str(first),4800),(str(TODAY),5300),(str(second),6800)],'Исходная, действующая и сезонная цены')
+ events=sql("""select actor_user_id,details from audit_events where hotel_id=%s
+               and entity_id=%s and action='EXTEND_STAY'""",(hotel,rid(br)),one=False)
+ check(len(events)==1 and events[0][0]==2 and events[0][1]['stay_id']==saved[1]
+       and events[0][1]['old_checkout']==str(TODAY) and events[0][1]['new_checkout']==str(end),'Одно событие с автором и обеими датами')
+ check(scalar("select count(*) from reservation_rooms where room_id=%s",(room,))==1,'Вторая бронь не создана')
+ ctx['extension']=(br,room,hotel,day_id,first,second,end,saved)
+ return 'HTTP 200; прежняя ночь 4800 RUB, дополнительные 5300 и 6800 RUB, всего 16900 RUB. Бронь, проживание и счёт сохранены. Повтор команды: одно событие EXTEND_STAY; гость и сотрудник без доступа: HTTP 403.'
+
+@case('TC-183','Продление при занятом или выведенном из эксплуатации номере','FE-6 BR-3.2.1 BR-3.2.8',
+      'UC-10: отказ в продлении','Активное проживание, следующая бронь начинается в текущую дату выезда',
+      'Дата выезда позже начала следующей брони','Попытаться продлить при пересечении и при блокировке. Сверить состояние.',
+      'Два отказа с пояснениями. Дата, цена и журнал успешных продлений сохранены.')
+def _():
+ br,room,hotel,_,_,_,end,_=ctx['extension']
+ after=end+timedelta(days=1)
+ new_booking(room,end,after)
+ def state():
+  return sql("select date_to,price_total,nightly_prices from reservation_rooms where reservation_room_id=%s",(rid(br),))
+ original=state()
+ request={'checkout':str(after)}
+ result=cmd('reception','extend-stay',br,request,409).json()
+ check('уже занят' in result['detail'] and state()==original,'Пересечение распознано, данные сохранены')
+ sql("update rooms set operational_status='OUT_OF_SERVICE' where room_id=%s",(room,))
+ blocked=cmd('reception','extend-stay',br,request,409).json()
+ check('выведен из эксплуатации' in blocked['detail'] and state()==original,'Эксплуатационная блокировка распознана, данные сохранены')
+ sql("update rooms set operational_status='READY' where room_id=%s",(room,))
+ check(scalar("select count(*) from audit_events where entity_id=%s and action='EXTEND_STAY'",(rid(br),))==1,'Отказы не создали событий успешной операции')
+ return 'HTTP 409 в обоих случаях. Дата, детализация и сумма сохранены; зарегистрировано только одно успешное продление.'
+
+@case('TC-184','Ночной аудит и окончательный расчёт после продления','FE-6 UC-20 BR-3.5.1',
+      'UC-10: расчёт за продлённое проживание','Проживание продлено, существующий счёт открыт',
+      '5300 RUB в операционные сутки, итог 16900 RUB','Закрыть текущие сутки, попытаться выехать с долгом, оплатить и оформить выезд.',
+      'Суточная проводка создана один раз, итог включает все ночи, исходный счёт закрывается с нулевым балансом.')
+def _():
+ br,room,hotel,day_id,first,second,end,saved=ctx['extension']
+ folio_id=saved[2]
+ cmd('accountant','close-day',f'NA-{day_id}',{'actualCash':0,'verified':True},200)
+ def lodging():
+  return sql("""select service_date,signed_amount from folio_entries where folio_id=%s and operation_kind='LODGING'
+                order by service_date""",(folio_id,),one=False)
+ check(lodging()==[(TODAY,5300)],'Аудит провёл добавленную ночь по сохранённой цене')
+ cmd('accountant','close-day',f'NA-{day_id}',{'actualCash':0,'verified':True},409)
+ cmd('reception','check-out',br,{'verified':True},409)
+ cmd('accountant','payment',br,{'amount':'16900','method':'Банковская карта'})
+ cmd('reception','check-out',br,{'verified':True})
+ check(lodging()==[(first,4800),(TODAY,5300),(second,6800)],'Выезд дополнил проводки без повтора суточного начисления')
+ check(sql("select status,(select sum(signed_amount) from folio_entries where folio_id=f.folio_id) from folios f where folio_id=%s",(folio_id,))==('CLOSED',0),'Тот же счёт закрыт с нулевым балансом')
+ check(sql("select stay_id,status from stays where reservation_room_id=%s",(rid(br),))==(saved[1],'CLOSED'),'Закрыта исходная запись проживания')
+ return 'Аудит начислил 5300 RUB. После оплаты 16900 RUB закрыты тот же счёт и проживание. Три ночи по одной проводке, баланс 0 RUB.'
+
 with TestClient(app.app) as life:
     anon=TestClient(app.app)
     clients.update({role:TestClient(app.app) for role in ROLES})
@@ -493,7 +577,7 @@ with TestClient(app.app) as life:
 
 counts=Counter(r['status'] for r in results)
 lines=[f'Интеграционные испытания | {TODAY:%d.%m.%Y} | PostgreSQL {scalar("show server_version")}',
-       f'Проверено {len(results)}: PASS {counts["PASS"]}, FAIL {counts["FAIL"]}. Не проверено: {181-len(results)}.',
+       f'Проверено {len(results)}: PASS {counts["PASS"]}, FAIL {counts["FAIL"]}. Не проверено: {184-len(results)}.',
        'Запись выполнялась в отдельной базе.']
 for item in results:
     detail=item['actual']
@@ -508,3 +592,5 @@ lines.extend(['','Проверка процедур и SQL',*(f'{i} {s} | {t}' f
 if report:
     Path(report).write_text('\n'.join(lines)+'\n',encoding='utf-8')
 print(counts)
+if counts['PASS'] != len(results):
+    raise SystemExit(1)

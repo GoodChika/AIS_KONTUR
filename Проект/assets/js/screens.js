@@ -553,8 +553,12 @@ function bookingScreen(booking) {
         if (can("reception"))
             actions.push(link("Оформить заезд", "check-in/" + booking.id, "primary"));
     }
-    if (can("reception") && booking.status === "CHECKED_IN")
-        actions.push(link("Оформить выезд", "check-out/" + booking.id, "primary"));
+    if (can("reception") && booking.status === "CHECKED_IN") {
+        actions.push(
+            button("Продлить проживание", "extend-stay", booking.id),
+            link("Оформить выезд", "check-out/" + booking.id, "primary"),
+        );
+    }
     return {
         title: "Бронирование " + booking.id,
         subtitle: booking.guest + " · " + hotelName(booking.hotel),

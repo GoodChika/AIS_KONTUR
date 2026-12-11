@@ -164,6 +164,18 @@ function openForm(action, id) {
                 </div>
             `;
             break;
+        case "extend-stay": {
+            const booking = ownedBooking(id);
+            if (!can("reception") || booking.status !== "CHECKED_IN")
+                throw Error("Продлить можно только активное проживание");
+            title = "Продлить проживание";
+            body = `
+                <p>${roomName(booking.room)} · текущий выезд ${formatDate(booking.checkout)}</p>
+                ${field("Новая дата выезда", "checkout", "date")}
+            `;
+            submit = "Продлить";
+            break;
+        }
         case "cancel-booking":
             ownedBooking(id);
             title = "Отменить бронирование?";
